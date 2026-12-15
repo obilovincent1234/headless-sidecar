@@ -120,9 +120,15 @@ async function capture(url, timeoutMs = 45000, waitMs = 9000, referer = '') {
     }
   };
   await clickPlay();
-  await new Promise((r) => setTimeout(r, Math.min(Math.max(waitMs, 1000), 25000)));
-  await clickPlay();
-  await new Promise((r) => setTimeout(r, 4000));
+  // Poll until a direct stream shows up (players vary wildly in load
+  // speed); return as soon as one is captured instead of always
+  // waiting the full budget — keeps captures well inside caller timeouts.
+  const deadline = Date.now() + Math.min(Math.max(waitMs, 1000), 25000) + 8000;
+  while (Date.now() < deadline) {
+    if (streams.size > 0) break;
+    await new Promise((r) => setTimeout(r, 2000));
+    await clickPlay();
+  }
   let finalUrl = url;
   try {
     finalUrl = page.url();
