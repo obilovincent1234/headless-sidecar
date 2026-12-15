@@ -100,7 +100,10 @@ async function capture(url, timeoutMs = 45000, waitMs = 9000, referer = '') {
     }
   });
   try {
-    await page.goto(url, { waitUntil: 'domcontentloaded', timeout: Math.min(Math.max(timeoutMs, 5000), 90000) });
+    // 'commit' resolves as soon as navigation starts — players load their
+    // stream requests asynchronously long after, and waiting for
+    // domcontentloaded from slow/datacenter IPs eats the whole budget.
+    await page.goto(url, { waitUntil: 'commit', timeout: Math.min(Math.max(timeoutMs, 5000), 90000) });
   } catch {
     /* partial load is fine — players often keep fetching in background */
   }
