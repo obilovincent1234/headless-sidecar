@@ -185,10 +185,17 @@ async function captureHtmlInner(url, timeoutMs = 45000, waitMs = 6000, referer =
   }
   let status = 0;
   try {
-    const r = await page.goto(url, { waitUntil: 'commit', timeout: Math.min(Math.max(timeoutMs, 5000), 90000) });
+    const r = await page.goto(url, { waitUntil: 'domcontentloaded', timeout: Math.min(Math.max(timeoutMs, 5000), 90000) });
     if (r) status = r.status();
   } catch { /* partial load still yields DOM below */ }
   await new Promise((res) => setTimeout(res, Math.min(Math.max(waitMs, 1000), 25000)));
+  // Cloudflare-style JS challenges need a few seconds to solve + redirect.
+  try {
+    const t = await page.title();
+    if (/just a moment|checking your browser|verify you are/i.test(t)) {
+      await new Promise((res) => setTimeout(res, 8000));
+    }
+  } catch { /* ignore */ }
   try { await page.mouse.click(640, 360); } catch { /* no-op */ }
   await new Promise((res) => setTimeout(res, 2500));
   let html = '';
