@@ -10,3 +10,11 @@ services:
     envVars:
       - key: SIDECAR_TOKEN
         sync: false
+      # Residential proxy for datacenter-blocked players. Set in the Render
+      # dashboard ONLY (contains credentials — never commit the value):
+      #   RESIDENTIAL_PROXY_URL=http://USER:PASS@HOST:PORT
+      #   RESIDENTIAL_PROXY_URL=socks5://USER:PASS@HOST:PORT
+      - key: RESIDENTIAL_PROXY_URL
+        sync: false
+      - key: SIDECAR_PROFILE_DIR
+        sync: false
