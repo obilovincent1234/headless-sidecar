@@ -119,6 +119,9 @@ async function launch() {
       args,
       headless: true,
       defaultViewport: { width: 1280, height: 720 },
+      // Bound every CDP call: a renderer hung on a hostile/blocked page must
+      // throw within 30s instead of wedging a capture slot indefinitely.
+      protocolTimeout: 30000,
     };
     if (PROFILE_DIR) launchOpts.userDataDir = PROFILE_DIR;
     const b = await puppeteer.launch(launchOpts);
@@ -179,7 +182,20 @@ function isMediaUrl(u, depth = 0) {
 }
 const DEBUG_URL_RE = /\.(m3u8|mp4|mpd|mov|mkv|webm|json)(?=[?&#/%]|$)|\/api\/proxy|manifest|playlist|sources=|punkflix|yenime|vidgold|flikhub/i;
 
+async function closePageBounded(page) {
+  await Promise.race([
+    page.close().catch(() => {}),
+    new Promise((r) => setTimeout(r, 4000)),
+  ]);
+}
+
 async function preparePage(page, referer, targetUrl = '') {
+  if (typeof page.setDefaultTimeout === 'function') {
+    try {
+      const maybePromise = page.setDefaultTimeout(20000);
+      if (maybePromise && typeof maybePromise.catch === 'function') maybePromise.catch(() => {});
+    } catch { /* ignore */ }
+  }
   await page.setUserAgent(UA);
   // Only force a Referer header when it is same-host context for the target:
   // a blanket Referer override also rewrites every subresource request, and
@@ -331,11 +347,26 @@ function frameUrls(page) {
   } catch { return []; }
 }
 
+async function withWatchdog(promise, ms, fallback) {
+  let timer = null;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise((resolve) => { timer = setTimeout(() => resolve(fallback), ms); }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 async function capture(url, opts = {}) {
   const startedAt = Date.now();
   await acquireSlot();
   try {
-    const out = await captureInner(url, opts);
+    const watchdogMs = (Number(opts.timeoutMs) || 45000) + (Number(opts.waitMs) || 9000) + 45000;
+    const out = await withWatchdog(captureInner(url, opts), watchdogMs, {
+      streams: [], finalUrl: url, title: '', frames: [], proxyUsed: !!PROXY, debugRequests: [], timedOut: true,
+    });
     capturesTotal++;
     out.durationMs = Date.now() - startedAt;
     console.log(`[sidecar] capture ${out.streams.length} stream(s) from ${String(out.finalUrl || url).slice(0, 80)} in ${out.durationMs}ms (active=${activeCaptures}, total=${capturesTotal})`);
@@ -438,7 +469,7 @@ async function captureInner(url, opts = {}) {
   try { finalUrl = page.url(); } catch { /* ignore */ }
   try { title = await page.title(); } catch { /* ignore */ }
   const frames = frameUrls(page);
-  await page.close().catch(() => {});
+  await closePageBounded(page);
   return { streams: [...streams.values()].slice(0, 10), finalUrl, title, frames, proxyUsed: !!PROXY, debugRequests };
 }
 
@@ -477,7 +508,7 @@ async function captureHtmlInner(url, opts = {}) {
     title = await page.title();
   } catch { /* ignore */ }
   const frames = frameUrls(page);
-  await page.close().catch(() => {});
+  await closePageBounded(page);
   return { html, finalUrl, status, title, frames, proxyUsed: !!PROXY };
 }
 
@@ -485,7 +516,10 @@ async function captureHtml(url, opts = {}) {
   const startedAt = Date.now();
   await acquireSlot();
   try {
-    const out = await captureHtmlInner(url, opts);
+    const watchdogMs = (Number(opts.timeoutMs) || 45000) + (Number(opts.waitMs) || 6000) + 45000;
+    const out = await withWatchdog(captureHtmlInner(url, opts), watchdogMs, {
+      html: '', finalUrl: url, status: 0, title: '', frames: [], proxyUsed: !!PROXY, timedOut: true,
+    });
     console.log(`[sidecar] html ${String(out.finalUrl).slice(0, 80)} -> ${out.html.length} bytes proxy=${out.proxyUsed} in ${Date.now() - startedAt}ms`);
     return out;
   } finally {
