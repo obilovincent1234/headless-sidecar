@@ -39,9 +39,19 @@ async function launch() {
     if (localPath) {
       executablePath = localPath;
     } else {
-      const chromium = require('@sparticuz/chromium');
-      executablePath = await chromium.executablePath();
-      args = [...chromium.args, '--no-sandbox', '--disable-dev-shm-usage', '--single-process', '--disable-blink-features=AutomationControlled'];
+      // @sparticuz/chromium API shape varies by version (function vs
+      // promise/string property, CJS vs ESM default) — normalise all.
+      const mod = require('@sparticuz/chromium');
+      const chromium = mod.default || mod;
+      const ep = chromium.executablePath;
+      executablePath = typeof ep === 'function' ? await ep() : await ep;
+      let chrArgs = [];
+      try {
+        chrArgs = typeof chromium.args === 'function' ? await chromium.args() : (chromium.args || []);
+      } catch {
+        chrArgs = [];
+      }
+      args = [...chrArgs, '--no-sandbox', '--disable-dev-shm-usage', '--single-process', '--disable-blink-features=AutomationControlled'];
     }
     const b = await puppeteer.launch({ executablePath, args, headless: true, defaultViewport: { width: 1280, height: 720 } });
     b.on('disconnected', () => {
