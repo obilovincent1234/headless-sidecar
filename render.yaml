@@ -1,0 +1,12 @@
+services:
+  - type: web
+    name: nexthour-headless-sidecar
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    # Chromium needs real memory: Standard (2GB) recommended.
+    # Free/Starter (512MB) will likely OOM under capture load.
+    plan: standard
+    healthCheckPath: /health
+    envVars:
+      - key: SIDECAR_TOKEN
+        sync: false

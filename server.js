@@ -1,0 +1,172 @@
+// Nexthour headless capture sidecar.
+//
+// Opens a URL in headless Chromium, watches network traffic, and returns
+// the DIRECT stream URLs (.m3u8/.mp4) the player actually loads — including
+// players behind JS challenges/obfuscated bundles that plain HTTP clients
+// cannot resolve (MultiEmbed/SuperEmbed, AutoEmbed, Embed.su, SmashyStream).
+//
+//   POST /capture   {url, timeoutMs?, waitMs?}   (header X-Sidecar-Token if SIDECAR_TOKEN set)
+//   → {streams:[{url, referer, origin, userAgent}], finalUrl}
+//   GET  /health    → {ok:true, browser:bool}
+//
+// One capture at a time (single-page queue) to bound memory on small hosts.
+// Chromium: @sparticuz/chromium on Render/serverless; set LOCAL_CHROMIUM_PATH
+// to use a system Chrome locally (dev).
+const http = require('http');
+
+const PORT = Number(process.env.PORT || 8080);
+const TOKEN = process.env.SIDECAR_TOKEN || '';
+const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
+
+let puppeteer;
+try {
+  puppeteer = require('puppeteer-core');
+} catch (e) {
+  console.error('puppeteer-core missing — run: npm install');
+  process.exit(1);
+}
+
+let browser = null;
+let launching = null;
+
+async function launch() {
+  if (browser) return browser;
+  if (launching) return launching;
+  launching = (async () => {
+    let executablePath;
+    let args = ['--no-sandbox', '--disable-dev-shm-usage', '--mute-audio', '--autoplay-policy=no-user-gesture-required', '--disable-blink-features=AutomationControlled', '--window-size=1280,720'];
+    const localPath = process.env.LOCAL_CHROMIUM_PATH;
+    if (localPath) {
+      executablePath = localPath;
+    } else {
+      const chromium = require('@sparticuz/chromium');
+      executablePath = await chromium.executablePath();
+      args = [...chromium.args, '--no-sandbox', '--disable-dev-shm-usage', '--single-process', '--disable-blink-features=AutomationControlled'];
+    }
+    const b = await puppeteer.launch({ executablePath, args, headless: true, defaultViewport: { width: 1280, height: 720 } });
+    b.on('disconnected', () => {
+      browser = null;
+      launching = null;
+    });
+    browser = b;
+    return b;
+  })();
+  return launching;
+}
+
+// Serialize captures: one page at a time keeps memory bounded on small dynos.
+let queue = Promise.resolve();
+function enqueue(fn) {
+  const run = queue.then(fn, fn);
+  queue = run.catch(() => {});
+  return run;
+}
+
+async function capture(url, timeoutMs = 45000, waitMs = 9000, referer = '') {
+  const b = await launch();
+  const page = await b.newPage();
+  const streams = new Map();
+  await page.setUserAgent(UA);
+  try {
+    await page.evaluateOnNewDocument(() => {
+      Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+    });
+  } catch { /* ignore */ }
+  if (referer) {
+    try { await page.setExtraHTTPHeaders({ Referer: referer }); } catch { /* ignore */ }
+  }
+  page.on('response', (res) => {
+    try {
+      const u = res.url();
+      const ct = String((res.headers() || {})['content-type'] || '');
+      if (!(/\.(m3u8|mp4)(\?|$)/i.test(u) || ct.includes('mpegurl') || ct.includes('application/x-mpegurl'))) return;
+      if (/\.ts(\?|$)/i.test(u)) return; // segments, not playlists
+      if (!streams.has(u)) {
+        const h = res.request().headers() || {};
+        streams.set(u, { url: u, referer: h.referer || '', origin: h.origin || '', userAgent: h['user-agent'] || UA });
+      }
+    } catch {
+      /* ignore */
+    }
+  });
+  try {
+    await page.goto(url, { waitUntil: 'domcontentloaded', timeout: Math.min(Math.max(timeoutMs, 5000), 90000) });
+  } catch {
+    /* partial load is fine — players often keep fetching in background */
+  }
+  const clickPlay = async () => {
+    try {
+      await page.mouse.click(640, 360);
+    } catch {
+      /* no-op */
+    }
+    try {
+      for (const frame of page.frames()) {
+        if (frame === page.mainFrame()) continue;
+        await frame.mouse.click(640, 360).catch(() => {});
+      }
+    } catch {
+      /* no-op */
+    }
+  };
+  await clickPlay();
+  await new Promise((r) => setTimeout(r, Math.min(Math.max(waitMs, 1000), 25000)));
+  await clickPlay();
+  await new Promise((r) => setTimeout(r, 4000));
+  let finalUrl = url;
+  try {
+    finalUrl = page.url();
+  } catch {
+    /* ignore */
+  }
+  await page.close().catch(() => {});
+  return { streams: [...streams.values()].slice(0, 10), finalUrl };
+}
+
+function readJson(req) {
+  return new Promise((resolve) => {
+    let body = '';
+    req.on('data', (c) => {
+      body += c;
+      if (body.length > 1e6) req.destroy();
+    });
+    req.on('end', () => {
+      try {
+        resolve(JSON.parse(body || '{}'));
+      } catch {
+        resolve({});
+      }
+    });
+  });
+}
+
+const server = http.createServer(async (req, res) => {
+  const reply = (code, obj) => {
+    res.writeHead(code, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(obj));
+  };
+  try {
+    if (req.method === 'GET' && (req.url === '/health' || req.url === '/api/health')) {
+      return reply(200, { ok: true, browser: !!browser });
+    }
+    if (req.method === 'POST' && req.url === '/capture') {
+      if (TOKEN && req.headers['x-sidecar-token'] !== TOKEN) {
+        return reply(401, { ok: false, error: 'unauthorized' });
+      }
+      const body = await readJson(req);
+      const url = String(body.url || '');
+      if (!/^https?:\/\//i.test(url)) {
+        return reply(400, { ok: false, error: 'url required (http/https)' });
+      }
+      const result = await enqueue(() => capture(url, body.timeoutMs || 45000, body.waitMs || 9000, String(body.referer || '')));
+      return reply(200, { ok: true, ...result });
+    }
+    return reply(404, { ok: false, error: 'not found' });
+  } catch (e) {
+    return reply(500, { ok: false, error: String((e && e.message) || e).slice(0, 300) });
+  }
+});
+
+server.listen(PORT, '0.0.0.0', () => {
+  console.log(`headless sidecar listening on 0.0.0.0:${PORT} token=${TOKEN ? 'set' : 'OFF'}`);
+});

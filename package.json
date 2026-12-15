@@ -1,0 +1,13 @@
+{
+  "name": "nexthour-headless-sidecar",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Headless-browser stream capture sidecar for Nexthour Node providers (MultiEmbed/SuperEmbed, AutoEmbed, Embed.su, SmashyStream)",
+  "main": "server.js",
+  "scripts": { "start": "node server.js" },
+  "engines": { "node": ">=18.0.0" },
+  "dependencies": {
+    "@sparticuz/chromium": "latest",
+    "puppeteer-core": "^23.0.0"
+  }
+}
