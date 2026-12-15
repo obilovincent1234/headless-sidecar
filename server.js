@@ -139,25 +139,41 @@ async function launch() {
 // Bounded parallelism: captures run side-by-side in separate pages of the
 // same browser (SIDECAR_CONCURRENCY, default 2 — raise on bigger hosts,
 // lower it if the container OOMs). Each capture is one page; the browser
-// process itself is shared.
+// process itself is shared. Requests that wait too long for a slot are
+// rejected instead of queueing (and holding callers) indefinitely.
 const CONCURRENCY = Math.max(1, Math.min(8, Number(process.env.SIDECAR_CONCURRENCY) || 2));
+const QUEUE_TIMEOUT_MS = Math.max(5000, Math.min(120000, Number(process.env.SIDECAR_QUEUE_TIMEOUT_MS) || 30000));
 let activeCaptures = 0;
 const captureWaiters = [];
 let capturesTotal = 0;
 let htmlTotal = 0;
 let lastCaptureMs = 0;
+let lastError = null;
 async function acquireSlot() {
   if (activeCaptures < CONCURRENCY) {
     activeCaptures++;
     return;
   }
-  await new Promise((resolve) => captureWaiters.push(resolve));
+  await new Promise((resolve, reject) => {
+    const waiter = { resolve, reject, timer: null };
+    waiter.timer = setTimeout(() => {
+      const idx = captureWaiters.indexOf(waiter);
+      if (idx >= 0) captureWaiters.splice(idx, 1);
+      const err = new Error(`sidecar queue timeout after ${QUEUE_TIMEOUT_MS}ms (busy=${activeCaptures}, queued=${captureWaiters.length})`);
+      err.code = 'EQUEUE_TIMEOUT';
+      reject(err);
+    }, QUEUE_TIMEOUT_MS);
+    captureWaiters.push(waiter);
+  });
   activeCaptures++;
 }
 function releaseSlot() {
-  activeCaptures--;
+  activeCaptures = Math.max(0, activeCaptures - 1);
   const next = captureWaiters.shift();
-  if (next) next();
+  if (next) {
+    clearTimeout(next.timer);
+    next.resolve();
+  }
 }
 
 const MEDIA_RE = /\.(m3u8|mp4|mov|mkv|webm|mpd)$/i;
@@ -347,29 +363,56 @@ function frameUrls(page) {
   } catch { return []; }
 }
 
-async function withWatchdog(promise, ms, fallback) {
+async function withWatchdog(promise, ms, fallback, onTimeout) {
   let timer = null;
   try {
     return await Promise.race([
       promise,
-      new Promise((resolve) => { timer = setTimeout(() => resolve(fallback), ms); }),
+      new Promise((resolve) => {
+        timer = setTimeout(() => {
+          // Caller already gave up; kill the underlying page so it cannot
+          // keep consuming browser/memory after its slot was released.
+          if (onTimeout) {
+            try { const r = onTimeout(); if (r && r.catch) r.catch(() => {}); } catch { /* ignore */ }
+          }
+          resolve(fallback);
+        }, ms);
+      }),
     ]);
   } finally {
     if (timer) clearTimeout(timer);
   }
 }
 
+function boundedOpts(opts = {}) {
+  const timeoutMs = Math.min(Math.max(Number(opts.timeoutMs) || 45000, 5000), 60000);
+  const waitMs = Math.min(Math.max(Number(opts.waitMs) || 9000, 1000), 25000);
+  // Hard lifetime: nav/click/polling may never exceed this, even when the
+  // caller asks for more. Keeps a 12s/40s caller budget honest.
+  const lifetimeMs = Math.min(timeoutMs + waitMs + 15000, 90000);
+  return { timeoutMs, waitMs, lifetimeMs };
+}
+
 async function capture(url, opts = {}) {
   const startedAt = Date.now();
+  const { lifetimeMs } = boundedOpts(opts);
   await acquireSlot();
+  let pageRef = null;
   try {
-    const watchdogMs = (Number(opts.timeoutMs) || 45000) + (Number(opts.waitMs) || 9000) + 45000;
-    const out = await withWatchdog(captureInner(url, opts), watchdogMs, {
-      streams: [], finalUrl: url, title: '', frames: [], proxyUsed: !!PROXY, debugRequests: [], timedOut: true,
-    });
+    const out = await withWatchdog(
+      captureInner(url, opts, (p) => { pageRef = p; }),
+      lifetimeMs,
+      { streams: [], finalUrl: url, title: '', frames: [], proxyUsed: !!PROXY, debugRequests: [], timedOut: true },
+      async () => { if (pageRef) await closePageBounded(pageRef); }
+    );
     capturesTotal++;
     out.durationMs = Date.now() - startedAt;
-    console.log(`[sidecar] capture ${out.streams.length} stream(s) from ${String(out.finalUrl || url).slice(0, 80)} in ${out.durationMs}ms (active=${activeCaptures}, total=${capturesTotal})`);
+    if (out.timedOut) {
+      lastError = `capture watchdog ${lifetimeMs}ms for ${String(url).slice(0, 100)}`;
+      console.warn(`[sidecar] capture TIMEOUT after ${out.durationMs}ms (lifetime cap ${lifetimeMs}ms) url=${String(url).slice(0, 100)} active=${activeCaptures}`);
+    } else {
+      console.log(`[sidecar] capture ${out.streams.length} stream(s) from ${String(out.finalUrl || url).slice(0, 80)} in ${out.durationMs}ms (active=${activeCaptures}, total=${capturesTotal})`);
+    }
     return out;
   } finally {
     lastCaptureMs = Date.now() - startedAt;
@@ -377,11 +420,13 @@ async function capture(url, opts = {}) {
   }
 }
 
-async function captureInner(url, opts = {}) {
-  const timeoutMs = Math.min(Math.max(Number(opts.timeoutMs) || 45000, 5000), 120000);
-  const waitMs = Math.min(Math.max(Number(opts.waitMs) || 9000, 1000), 45000);
+async function captureInner(url, opts = {}, onPage = null) {
+  const { timeoutMs, waitMs, lifetimeMs } = boundedOpts(opts);
+  const hardDeadline = Date.now() + lifetimeMs;
+  const withinLifetime = () => Date.now() < hardDeadline;
   const b = await launch();
   const page = await b.newPage();
+  if (onPage) onPage(page);
   const streams = new Map();
   const debugRequests = [];
   const addStream = (u, referer, origin, userAgent) => {
@@ -425,29 +470,31 @@ async function captureInner(url, opts = {}) {
   // interactive and fetching its playlist. (Puppeteer's goto timeout would
   // abort the load; racing leaves it running in the background while we
   // interact/poll.) Fallback retry only if it never lands at all.
+  const navBudgetMs = Math.min(9000, Math.max(2000, lifetimeMs - (Date.now() - navStartedAt) - 5000));
   const navPromise = page.goto(url, { waitUntil: 'domcontentloaded', timeout: timeoutMs })
     .catch(() => {});
   await Promise.race([
     navPromise,
-    new Promise((r) => setTimeout(r, 9000)),
+    new Promise((r) => setTimeout(r, navBudgetMs)),
   ]);
-  if (page.url() === 'about:blank') {
+  if (withinLifetime() && page.url() === 'about:blank') {
     await Promise.race([
       navPromise,
-      new Promise((r) => setTimeout(r, 10000)),
+      new Promise((r) => setTimeout(r, Math.min(10000, Math.max(2000, hardDeadline - Date.now() - 4000)))),
     ]);
   }
-  if (page.url() === 'about:blank') {
-    try { await page.goto(url, { waitUntil: 'load', timeout: 20000 }); } catch { /* give polling a chance */ }
+  if (withinLifetime() && page.url() === 'about:blank') {
+    try { await page.goto(url, { waitUntil: 'load', timeout: Math.max(2000, Math.min(20000, hardDeadline - Date.now())) }); } catch { /* give polling a chance */ }
   }
   console.log(`[sidecar] nav ${Date.now() - navStartedAt}ms url=${page.url().slice(0, 90)} streams=${streams.size}`);
-  await waitOutChallenge(page, Math.min(waitMs, 15000));
-  await interact(page, opts);
+  if (withinLifetime()) await waitOutChallenge(page, Math.min(waitMs, 15000, Math.max(0, hardDeadline - Date.now())));
+  if (withinLifetime()) await interact(page, opts);
   console.log(`[sidecar] interact1 done +${Date.now() - navStartedAt}ms streams=${streams.size}`);
   // Poll until a direct stream shows up (players vary wildly in load
   // speed); return as soon as one is captured instead of always
   // waiting the full budget — keeps captures well inside caller timeouts.
-  const deadline = Date.now() + waitMs + 8000;
+  // The hard lifetime deadline always wins over waitMs.
+  const deadline = Math.min(Date.now() + waitMs + 8000, hardDeadline);
   let pollIter = 0;
   while (Date.now() < deadline) {
     if (streams.size > 0) break;
@@ -473,31 +520,38 @@ async function captureInner(url, opts = {}) {
   return { streams: [...streams.values()].slice(0, 10), finalUrl, title, frames, proxyUsed: !!PROXY, debugRequests };
 }
 
-async function captureHtmlInner(url, opts = {}) {
-  const timeoutMs = Math.min(Math.max(Number(opts.timeoutMs) || 45000, 5000), 120000);
-  const waitMs = Math.min(Math.max(Number(opts.waitMs) || 6000, 1000), 30000);
+async function captureHtmlInner(url, opts = {}, onPage = null) {
+  const { timeoutMs, waitMs, lifetimeMs } = boundedOpts(opts);
+  const hardDeadline = Date.now() + lifetimeMs;
+  const remaining = () => Math.max(0, hardDeadline - Date.now());
   const b = await launch();
   const page = await b.newPage();
+  if (onPage) onPage(page);
   await preparePage(page, opts.referer || '', url);
   let status = 0;
   try {
-    const r = await page.goto(url, { waitUntil: 'domcontentloaded', timeout: timeoutMs });
-    if (r) status = r.status();
+    // Race the navigation: never block past the lifetime cap on a slow
+    // DOMContentLoaded; partial DOM is still harvested below.
+    const nav = page.goto(url, { waitUntil: 'domcontentloaded', timeout: timeoutMs })
+      .then((r) => { status = r ? r.status() : 0; })
+      .catch(() => {});
+    await Promise.race([nav, new Promise((r) => setTimeout(r, Math.min(remaining(), Math.max(3000, lifetimeMs - 8000))))]);
   } catch { /* partial load still yields DOM below */ }
-  await new Promise((res) => setTimeout(res, Math.min(waitMs, 12000)));
+  if (remaining() > 1000) await new Promise((res) => setTimeout(res, Math.min(waitMs, 12000, remaining())));
   // Cloudflare-style JS challenges need a few seconds to solve + redirect.
-  await waitOutChallenge(page, 15000);
-  await interact(page, opts);
-  await new Promise((res) => setTimeout(res, 2500));
+  if (remaining() > 1000) await waitOutChallenge(page, Math.min(15000, remaining()));
+  if (remaining() > 500) await interact(page, opts);
+  if (remaining() > 500) await new Promise((res) => setTimeout(res, Math.min(2500, remaining())));
   // Some players mint their real embed iframe asynchronously after the
   // click (Filmo's /n/ → VOE). Wait briefly for a non-main https frame to
   // appear so callers harvesting frames get the resolved embed, not a
   // single-use mint URL. Pages with frames already present skip instantly.
   for (let i = 0; i < 3; i++) {
+    if (remaining() <= 500) break;
     const urls = frameUrls(page);
     const main = urls[0] || '';
     if (urls.some((u) => u !== main && u !== 'about:blank' && !u.startsWith('chrome-error'))) break;
-    await new Promise((res) => setTimeout(res, 2000));
+    await new Promise((res) => setTimeout(res, Math.min(2000, remaining())));
   }
   let html = '';
   let finalUrl = url;
@@ -514,13 +568,22 @@ async function captureHtmlInner(url, opts = {}) {
 
 async function captureHtml(url, opts = {}) {
   const startedAt = Date.now();
+  const { lifetimeMs } = boundedOpts(opts);
   await acquireSlot();
+  let pageRef = null;
   try {
-    const watchdogMs = (Number(opts.timeoutMs) || 45000) + (Number(opts.waitMs) || 6000) + 45000;
-    const out = await withWatchdog(captureHtmlInner(url, opts), watchdogMs, {
-      html: '', finalUrl: url, status: 0, title: '', frames: [], proxyUsed: !!PROXY, timedOut: true,
-    });
-    console.log(`[sidecar] html ${String(out.finalUrl).slice(0, 80)} -> ${out.html.length} bytes proxy=${out.proxyUsed} in ${Date.now() - startedAt}ms`);
+    const out = await withWatchdog(
+      captureHtmlInner(url, opts, (p) => { pageRef = p; }),
+      lifetimeMs,
+      { html: '', finalUrl: url, status: 0, title: '', frames: [], proxyUsed: !!PROXY, timedOut: true },
+      async () => { if (pageRef) await closePageBounded(pageRef); }
+    );
+    if (out.timedOut) {
+      lastError = `html watchdog ${lifetimeMs}ms for ${String(url).slice(0, 100)}`;
+      console.warn(`[sidecar] html TIMEOUT after ${Date.now() - startedAt}ms (lifetime cap ${lifetimeMs}ms) url=${String(url).slice(0, 100)}`);
+    } else {
+      console.log(`[sidecar] html ${String(out.finalUrl).slice(0, 80)} -> ${out.html.length} bytes proxy=${out.proxyUsed} in ${Date.now() - startedAt}ms`);
+    }
     return out;
   } finally {
     htmlTotal++;
@@ -547,13 +610,27 @@ function readJson(req) {
 }
 
 function bodyOpts(body) {
+  const { timeoutMs, waitMs } = boundedOpts(body || {});
   return {
-    timeoutMs: body.timeoutMs || 45000,
-    waitMs: body.waitMs || 9000,
+    timeoutMs,
+    waitMs,
     referer: String(body.referer || ''),
     clickSelector: body.clickSelector ? String(body.clickSelector).slice(0, 300) : '',
     clickText: body.clickText ? String(body.clickText).slice(0, 120) : '',
   };
+}
+
+function memoryReport() {
+  try {
+    const m = process.memoryUsage();
+    return {
+      rssMB: Math.round(m.rss / 1024 / 1024),
+      heapUsedMB: Math.round(m.heapUsed / 1024 / 1024),
+      heapTotalMB: Math.round(m.heapTotal / 1024 / 1024),
+    };
+  } catch {
+    return {};
+  }
 }
 
 const server = http.createServer(async (req, res) => {
@@ -573,6 +650,9 @@ const server = http.createServer(async (req, res) => {
         capturesTotal,
         htmlTotal,
         lastCaptureMs,
+        queueTimeoutMs: QUEUE_TIMEOUT_MS,
+        lastError,
+        memory: memoryReport(),
         // Safe to expose: presence + host:port only, never credentials.
         proxyConfigured: !!PROXY,
         proxyHost: PROXY ? PROXY.host : null,
@@ -609,3 +689,43 @@ const server = http.createServer(async (req, res) => {
 server.listen(PORT, '0.0.0.0', () => {
   console.log(`headless sidecar v2 listening on 0.0.0.0:${PORT} token=${TOKEN ? 'set' : 'OFF'} proxyEnv=${process.env.RESIDENTIAL_PROXY_URL ? 'set' : 'unset'} proxy=${PROXY ? PROXY.host : 'none'}`);
 });
+
+// --- Graceful shutdown ---------------------------------------------------
+// On SIGTERM (deploys/restarts): stop accepting new work, reject queued
+// waiters, close the shared browser, then exit. Without resume, in-flight
+// pages are killed by process exit — bounded by the hard exit deadline.
+let shuttingDown = false;
+async function initiateShutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`[sidecar] ${signal} received — shutting down (active=${activeCaptures}, queued=${captureWaiters.length})`);
+  const force = setTimeout(() => {
+    console.warn('[sidecar] shutdown deadline reached — forcing exit');
+    process.exit(1);
+  }, 15000);
+  if (typeof force.unref === 'function') force.unref();
+  try {
+    const waiters = captureWaiters.splice(0);
+    for (const w of waiters) {
+      clearTimeout(w.timer);
+      const err = new Error('sidecar shutting down');
+      err.code = 'ESHUTDOWN';
+      w.reject(err);
+    }
+    await new Promise((resolve) => server.close(() => resolve()));
+    if (browser) {
+      await Promise.race([
+        browser.close().catch(() => {}),
+        new Promise((r) => setTimeout(r, 8000)),
+      ]);
+      browser = null;
+    }
+    console.log('[sidecar] shutdown complete');
+    process.exit(0);
+  } catch (e) {
+    console.error('[sidecar] shutdown error:', e && e.message ? e.message : e);
+    process.exit(1);
+  }
+}
+process.on('SIGTERM', () => { initiateShutdown('SIGTERM'); });
+process.on('SIGINT', () => { initiateShutdown('SIGINT'); });
