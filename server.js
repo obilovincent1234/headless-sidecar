@@ -72,6 +72,7 @@ const CONCURRENCY = Math.max(1, Math.min(8, Number(process.env.SIDECAR_CONCURREN
 let activeCaptures = 0;
 const captureWaiters = [];
 let capturesTotal = 0;
+let htmlTotal = 0;
 let lastCaptureMs = 0;
 async function acquireSlot() {
   if (activeCaptures < CONCURRENCY) {
@@ -170,6 +171,50 @@ async function captureInner(url, timeoutMs = 45000, waitMs = 9000, referer = '')
   return { streams: [...streams.values()].slice(0, 10), finalUrl };
 }
 
+async function captureHtmlInner(url, timeoutMs = 45000, waitMs = 6000, referer = '') {
+  const b = await launch();
+  const page = await b.newPage();
+  await page.setUserAgent(UA);
+  try {
+    await page.evaluateOnNewDocument(() => {
+      Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+    });
+  } catch { /* ignore */ }
+  if (referer) {
+    try { await page.setExtraHTTPHeaders({ Referer: referer }); } catch { /* ignore */ }
+  }
+  let status = 0;
+  try {
+    const r = await page.goto(url, { waitUntil: 'commit', timeout: Math.min(Math.max(timeoutMs, 5000), 90000) });
+    if (r) status = r.status();
+  } catch { /* partial load still yields DOM below */ }
+  await new Promise((res) => setTimeout(res, Math.min(Math.max(waitMs, 1000), 25000)));
+  try { await page.mouse.click(640, 360); } catch { /* no-op */ }
+  await new Promise((res) => setTimeout(res, 2500));
+  let html = '';
+  let finalUrl = url;
+  try {
+    html = await page.content();
+    finalUrl = page.url();
+  } catch { /* ignore */ }
+  await page.close().catch(() => {});
+  return { html, finalUrl, status };
+}
+
+async function captureHtml(url, timeoutMs = 45000, waitMs = 6000, referer = '') {
+  const startedAt = Date.now();
+  await acquireSlot();
+  try {
+    const out = await captureHtmlInner(url, timeoutMs, waitMs, referer);
+    console.log(`[sidecar] html ${String(out.finalUrl).slice(0, 80)} -> ${out.html.length} bytes in ${Date.now() - startedAt}ms`);
+    return out;
+  } finally {
+    htmlTotal++;
+    lastCaptureMs = Date.now() - startedAt;
+    releaseSlot();
+  }
+}
+
 function readJson(req) {
   return new Promise((resolve) => {
     let body = '';
@@ -194,7 +239,19 @@ const server = http.createServer(async (req, res) => {
   };
   try {
     if (req.method === 'GET' && (req.url === '/health' || req.url === '/api/health')) {
-      return reply(200, { ok: true, browser: !!browser, busy: activeCaptures, concurrency: CONCURRENCY, queue: captureWaiters.length, capturesTotal, lastCaptureMs });
+      return reply(200, { ok: true, browser: !!browser, busy: activeCaptures, concurrency: CONCURRENCY, queue: captureWaiters.length, capturesTotal, htmlTotal, lastCaptureMs });
+    }
+    if (req.method === 'POST' && req.url === '/html') {
+      if (TOKEN && req.headers['x-sidecar-token'] !== TOKEN) {
+        return reply(401, { ok: false, error: 'unauthorized' });
+      }
+      const body = await readJson(req);
+      const url = String(body.url || '');
+      if (!/^https?:\/\//i.test(url)) {
+        return reply(400, { ok: false, error: 'url required (http/https)' });
+      }
+      const result = await captureHtml(url, body.timeoutMs || 45000, body.waitMs || 6000, String(body.referer || ''));
+      return reply(200, { ok: true, ...result });
     }
     if (req.method === 'POST' && req.url === '/capture') {
       if (TOKEN && req.headers['x-sidecar-token'] !== TOKEN) {
