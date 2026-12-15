@@ -64,15 +64,43 @@ async function launch() {
   return launching;
 }
 
-// Serialize captures: one page at a time keeps memory bounded on small dynos.
-let queue = Promise.resolve();
-function enqueue(fn) {
-  const run = queue.then(fn, fn);
-  queue = run.catch(() => {});
-  return run;
+// Bounded parallelism: captures run side-by-side in separate pages of the
+// same browser (SIDECAR_CONCURRENCY, default 2 — raise on bigger hosts,
+// lower it if the container OOMs). Each capture is one page; the browser
+// process itself is shared.
+const CONCURRENCY = Math.max(1, Math.min(8, Number(process.env.SIDECAR_CONCURRENCY) || 2));
+let activeCaptures = 0;
+const captureWaiters = [];
+let capturesTotal = 0;
+let lastCaptureMs = 0;
+async function acquireSlot() {
+  if (activeCaptures < CONCURRENCY) {
+    activeCaptures++;
+    return;
+  }
+  await new Promise((resolve) => captureWaiters.push(resolve));
+  activeCaptures++;
+}
+function releaseSlot() {
+  activeCaptures--;
+  const next = captureWaiters.shift();
+  if (next) next();
 }
 
 async function capture(url, timeoutMs = 45000, waitMs = 9000, referer = '') {
+  const startedAt = Date.now();
+  await acquireSlot();
+  try {
+    return await captureInner(url, timeoutMs, waitMs, referer);
+  } finally {
+    capturesTotal++;
+    lastCaptureMs = Date.now() - startedAt;
+    console.log(`[sidecar] capture done in ${lastCaptureMs}ms (active=${activeCaptures}, total=${capturesTotal})`);
+    releaseSlot();
+  }
+}
+
+async function captureInner(url, timeoutMs = 45000, waitMs = 9000, referer = '') {
   const b = await launch();
   const page = await b.newPage();
   const streams = new Map();
@@ -166,7 +194,7 @@ const server = http.createServer(async (req, res) => {
   };
   try {
     if (req.method === 'GET' && (req.url === '/health' || req.url === '/api/health')) {
-      return reply(200, { ok: true, browser: !!browser });
+      return reply(200, { ok: true, browser: !!browser, busy: activeCaptures, concurrency: CONCURRENCY, queue: captureWaiters.length, capturesTotal, lastCaptureMs });
     }
     if (req.method === 'POST' && req.url === '/capture') {
       if (TOKEN && req.headers['x-sidecar-token'] !== TOKEN) {
@@ -177,7 +205,7 @@ const server = http.createServer(async (req, res) => {
       if (!/^https?:\/\//i.test(url)) {
         return reply(400, { ok: false, error: 'url required (http/https)' });
       }
-      const result = await enqueue(() => capture(url, body.timeoutMs || 45000, body.waitMs || 9000, String(body.referer || '')));
+      const result = await capture(url, body.timeoutMs || 45000, body.waitMs || 9000, String(body.referer || ''));
       return reply(200, { ok: true, ...result });
     }
     return reply(404, { ok: false, error: 'not found' });

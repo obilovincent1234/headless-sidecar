@@ -45,3 +45,19 @@ curl -X POST localhost:8080/capture -H 'X-Sidecar-Token: test123' \
   -H 'Content-Type: application/json' \
   -d '{"url":"https://autoembed.me/movie/tmdb/603"}'
 ```
+
+## Tuning & hosting notes
+
+- `SIDECAR_CONCURRENCY` (default 2): parallel captures. Each capture is a
+  browser page (~150-300MB). On 512MB plans keep 1-2; on 2GB+ use 3-4.
+  `GET /health` reports `busy`, `queue`, `concurrency`, `capturesTotal`.
+- **Oracle Cloud VPS:** great for capacity (free Ampere ARM tier fits
+  several concurrent captures), but note `@sparticuz/chromium` is x86_64
+  only — on ARM install the distro Chromium (`apt install chromium`) and
+  set `LOCAL_CHROMIUM_PATH=/usr/bin/chromium`. Oracle IPs are still
+  datacenter IPs: bot walls based on IP reputation (Turnstile, YouTube)
+  will persist; a US region does avoid EU legal blocks (e.g. Smashy 451).
+  For residential exits, run this sidecar where the residential IP is
+  (home PC/VPS on a home connection) and point Node at it via a tunnel.
+- Render free (512MB) will likely OOM with concurrency >1; Standard (2GB)
+  is the comfortable minimum for parallel captures.
