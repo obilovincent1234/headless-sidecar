@@ -32,9 +32,24 @@
 // Chromium: @sparticuz/chromium on Render/serverless; set LOCAL_CHROMIUM_PATH
 // to use a system Chrome locally (dev).
 const http = require('http');
+const crypto = require('crypto');
+const { validateTargetUrl, isBlockedLiteralUrl } = require('./utils/urlSafety');
 
 const PORT = Number(process.env.PORT || 8080);
 const TOKEN = process.env.SIDECAR_TOKEN || '';
+const IS_PRODUCTION = process.env.NODE_ENV === 'production';
+// Authentication is mandatory in production: refuse to start unauthenticated
+// rather than expose a full browser-capture service to anyone who finds it.
+if (IS_PRODUCTION && !TOKEN) {
+  console.error('[sidecar] FATAL: SIDECAR_TOKEN is required when NODE_ENV=production (refusing to start unauthenticated)');
+  process.exit(1);
+}
+function tokenMatches(given) {
+  if (!TOKEN) return !IS_PRODUCTION;
+  const a = Buffer.from(String(given || ''));
+  const b = Buffer.from(TOKEN);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
 const PROFILE_DIR = process.env.SIDECAR_PROFILE_DIR || '';
 
@@ -434,6 +449,7 @@ async function captureInner(url, opts = {}, onPage = null) {
     // re-filter by extension or proxy-wrapped playlists get dropped. Reject
     // obvious non-media (ad pixels/trackers sometimes ride along).
     if (!u || !/^https?:\/\//i.test(u) || /\.ts(?=[?&#]|$)/i.test(u)) return;
+    if (isBlockedLiteralUrl(u)) return; // private/local literal hosts (e.g. via redirects)
     if (/\.(gif|png|jpe?g|webp|css|js|json|txt)(?=[?&#]|$)/i.test(u) && !isMediaUrl(u)) return;
     if (/ping\.gif|jwplayer6|doubleclick|googlesyndication/i.test(u) && !isMediaUrl(u)) return;
     if (!streams.has(u)) streams.set(u, { url: u, referer: referer || '', origin: origin || '', userAgent: userAgent || UA });
@@ -659,24 +675,22 @@ const server = http.createServer(async (req, res) => {
         profilePersistent: !!PROFILE_DIR,
       });
     }
-    const authorized = !TOKEN || req.headers['x-sidecar-token'] === TOKEN;
+    const authorized = tokenMatches(req.headers['x-sidecar-token']);
     if (req.method === 'POST' && req.url === '/html') {
       if (!authorized) return reply(401, { ok: false, error: 'unauthorized' });
       const body = await readJson(req);
-      const url = String(body.url || '');
-      if (!/^https?:\/\//i.test(url)) {
-        return reply(400, { ok: false, error: 'url required (http/https)' });
-      }
+      let url;
+      try { url = await validateTargetUrl(body.url); }
+      catch (e) { return reply(e.status || 400, { ok: false, error: String(e.message || 'invalid url').slice(0, 200) }); }
       const result = await captureHtml(url, bodyOpts(body));
       return reply(200, { ok: true, ...result });
     }
     if (req.method === 'POST' && req.url === '/capture') {
       if (!authorized) return reply(401, { ok: false, error: 'unauthorized' });
       const body = await readJson(req);
-      const url = String(body.url || '');
-      if (!/^https?:\/\//i.test(url)) {
-        return reply(400, { ok: false, error: 'url required (http/https)' });
-      }
+      let url;
+      try { url = await validateTargetUrl(body.url); }
+      catch (e) { return reply(e.status || 400, { ok: false, error: String(e.message || 'invalid url').slice(0, 200) }); }
       const result = await capture(url, bodyOpts(body));
       return reply(200, { ok: true, ...result });
     }

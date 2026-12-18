@@ -4,7 +4,7 @@
   "version": "1.0.0",
   "description": "Headless-browser stream capture sidecar for Nexthour Node providers (MultiEmbed/SuperEmbed, AutoEmbed, Embed.su, SmashyStream)",
   "main": "server.js",
-  "scripts": { "start": "node server.js" },
+  "scripts": { "start": "node server.js", "test": "node --test" },
   "engines": { "node": ">=18.0.0" },
   "dependencies": {
     "@sparticuz/chromium": "latest",
